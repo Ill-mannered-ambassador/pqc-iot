@@ -1,7 +1,8 @@
 #include <stdio.h>
 #include <stdlib.h> 
-#include <string.h>  
-
+#include <string.h>
+#include <stdint.h>
+#include <libliteeth/udp.h>
 #include <irq.h>
 #include <libbase/uart.h>
 #include <libbase/console.h>
@@ -125,7 +126,16 @@ int main(void)
     printf("\n\n");
 
     wc_MlKemKey_Free(Bench_key);
-
+    static const uint8_t my_mac[6] = {0x10, 0xe2, 0xd5, 0x00, 0x00, 0x00};
+    printf("calling eth_init...\n");
+    eth_init();
+    printf("eth_init returned\n");
+    udp_start(my_mac, IPTOINT(192, 168, 1, 50));
+    printf("udp_start returned\n");
+    udp_arp_resolve(IPTOINT(192,168,1,100));
+    void *txbuf = udp_get_tx_buffer();
+    memcpy(txbuf, "hello", 5);
+    udp_send(9001, 9000, 5);
     printf("=== wolfSSL TLS Test Start ===\n");
 
     /* Initialize wolfSSL */

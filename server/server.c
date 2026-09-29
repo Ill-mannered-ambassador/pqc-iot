@@ -1,4 +1,3 @@
-/* UDP echo server - milestone 1 (no crypto yet). */
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
