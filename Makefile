@@ -1,5 +1,5 @@
 CC      = gcc
-CFLAGS  = -Wall -Wextra -Wpedantic -O2 -g
+CFLAGS  = -Wall -Wextra -Wpedantic -O2 -g -Icommon
 all: server/server client/client
 server/server: server/server.c
 	$(CC) $(CFLAGS) -o $@ $<

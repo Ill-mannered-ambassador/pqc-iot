@@ -1,0 +1,7 @@
+build/
+*.o
+server/server
+client/client
+*.pcapng
+CLAUDE.md
+.claude/
