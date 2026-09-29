@@ -12,6 +12,7 @@
 #include <wolfssl/wolfcrypt/wc_mlkem.h>
 #include <wolfssl/wolfcrypt/random.h>
 #include <wolfssl/ssl.h>
+#include <proto.h>
 
 // static FATFS fs;//File system object to use Fatfs
 
@@ -132,10 +133,13 @@ int main(void)
     printf("eth_init returned\n");
     udp_start(my_mac, IPTOINT(192, 168, 1, 50));
     printf("udp_start returned\n");
-    udp_arp_resolve(IPTOINT(192,168,1,100));
-    void *txbuf = udp_get_tx_buffer();
-    memcpy(txbuf, "hello", 5);
-    udp_send(9001, 9000, 5);
+    int arp = udp_arp_resolve(IPTOINT(192,168,1,100));
+    printf("arp_resolve: %d\n", arp);
+
+    uint8_t *txbuf = udp_get_tx_buffer();
+    msg_put_hdr(txbuf, MSG_HELLO, 0);
+    int sent = udp_send(CLIENT_PORT, SERVER_PORT, MSG_HDR_LEN);
+    printf("udp_send: %d\n", sent);
     printf("=== wolfSSL TLS Test Start ===\n");
 
     /* Initialize wolfSSL */
