@@ -3,16 +3,18 @@
  *
  * Session flow, as the constrained device sees it:
  *
- *   1. HELLO           ->  server
- *   2.                 <-  server public key (ML-KEM-768, 1184 B)
- *   3. encapsulate against that key -> (ciphertext, shared secret)
- *   4. ciphertext      ->  server            (1088 B)
- *   5. HKDF(shared secret) -> AES-256 key, both sides independently
+ *   1. HELLO            ->  server
+ *   2.                  <-  server public key (ML-KEM-768, 1184 B)
+ *   2b.                 <-  ML-DSA-65 signature over that key (fragmented),
+ *                           verified against the pinned server identity
+ *   3. encapsulate against the now-authenticated key -> (ct, shared secret)
+ *   4. ciphertext       ->  server            (1088 B)
+ *   5. HKDF(shared secret, salt=transcript) -> AES-256 key, both sides
  *   6. AES-256-GCM protected message -> server
  *
- * The device never generates a KEM keypair: it only encapsulates, which is
- * the cheaper half of the operation and the appropriate role for the
- * constrained end of the link.
+ * The device never generates a KEM keypair and never signs: it only
+ * encapsulates and verifies, which are the cheaper halves of each
+ * operation and the appropriate roles for the constrained end of a link.
  */
 
 #include <stdio.h>
@@ -33,7 +35,11 @@
 #include <wolfssl/wolfcrypt/hmac.h>
 #include <wolfssl/wolfcrypt/aes.h>
 #include <wolfssl/wolfcrypt/sha256.h>
+#include <wolfssl/wolfcrypt/dilithium.h>
+
 #include "proto.h"
+#include "seed.h"
+#include "server_id.h"
 
 #ifdef min
 #undef min
@@ -48,28 +54,70 @@
 
 #include <wolfssl/wolfcrypt/types.h>
 
+/* Set once the server's public key arrives; mixed into the DRBG seed so
+ * the device's encapsulation randomness is fresh per session. NULL before
+ * then, when only the build seed contributes. */
+static const uint8_t *g_session_pk = NULL;
+
 /*
- * KNOWN LIMITATION: the simulated SoC exposes no entropy source, so this
- * returns a fixed sequence. Every boot therefore produces identical
- * "random" values, which means the encapsulation randomness is fully
- * predictable and the resulting session key offers no real secrecy.
+ * DRBG seed source (CUSTOM_RAND_GENERATE_SEED).
  *
- * This is adequate to demonstrate protocol correctness and is retained so
- * runs are reproducible, but it must be replaced by a hardware TRNG (or a
- * ring-oscillator entropy core added to the SoC) before the design could
- * be considered secure. See the report for discussion.
+ * seed = HMAC-SHA256(key = BUILD_SEED, data = server_pk || label || ctr)
+ *
+ *   - BUILD_SEED is provisioned at build time into a gitignored header, so
+ *     an attacker reading the repository cannot reproduce the stream.
+ *   - server_pk differs every session, so the derived seed - and therefore
+ *     the encapsulation randomness - is fresh per session.
+ *
+ * Known limitation: an attacker who extracts BUILD_SEED from the flashed
+ * binary can still reproduce this, because server_pk travels in the clear.
+ * Closing that gap requires genuine per-session entropy on the device (a
+ * hardware TRNG) or a secure element that can use a key without exposing
+ * it. The simulated SoC offers neither, and a deterministic simulator
+ * cannot manufacture entropy. See the report's RNG analysis.
  */
-int CustomRngGenerateBlock(byte *output, word32 sz)
+int CustomRngGenerateBlock(unsigned char *output, unsigned int sz)
 {
-    for (word32 i = 0; i < sz; i++)
-        output[i] = (byte)(i * 37 + 123);
+    unsigned int done = 0;
+    uint32_t ctr = 0;
+
+    while (done < sz) {
+        uint8_t block[WC_SHA256_DIGEST_SIZE];
+        uint8_t ctrb[4] = {
+            (uint8_t)(ctr >> 24), (uint8_t)(ctr >> 16),
+            (uint8_t)(ctr >>  8), (uint8_t)(ctr)
+        };
+
+        Hmac hmac;
+        if (wc_HmacInit(&hmac, NULL, INVALID_DEVID) != 0)
+            return -1;
+        if (wc_HmacSetKey(&hmac, WC_SHA256, BUILD_SEED, BUILD_SEED_LEN) != 0) {
+            wc_HmacFree(&hmac);
+            return -1;
+        }
+        if (g_session_pk)
+            wc_HmacUpdate(&hmac, g_session_pk, KEM_PK_LEN);
+        wc_HmacUpdate(&hmac, (const byte *)"pqc-iot rng v1", 14);
+        wc_HmacUpdate(&hmac, ctrb, sizeof(ctrb));
+        if (wc_HmacFinal(&hmac, block) != 0) {
+            wc_HmacFree(&hmac);
+            return -1;
+        }
+        wc_HmacFree(&hmac);
+
+        unsigned int take = (sz - done < sizeof(block))
+                          ? (sz - done) : sizeof(block);
+        memcpy(output + done, block, take);
+        done += take;
+        ctr++;
+    }
     return 0;
 }
 
 #include <sys/time.h>
 #include <time.h>
 
-/* No RTC on this SoC; nothing in the MVP path depends on wall-clock time. */
+/* No RTC on this SoC; nothing in this protocol depends on wall-clock time. */
 int gettimeofday(struct timeval *tv, void *tz)
 {
     (void)tz;
@@ -84,11 +132,11 @@ int gettimeofday(struct timeval *tv, void *tz)
 /* UDP receive path                                                    */
 /*                                                                     */
 /* liteeth is poll-driven: udp_service() drains the MAC's receive slots */
-/* and invokes the registered callback from inside that call. The       */
-/* callback therefore does the minimum possible - copy the payload out  */
-/* of the driver's buffer and raise a flag - and all real work happens  */
-/* in the main loop. The flag and length are volatile because they are  */
-/* written in the callback and read in the polling loop.                */
+/* and invokes the registered callback from inside that call. The      */
+/* callback therefore does the minimum possible - copy the payload out */
+/* of the driver's buffer and raise a flag - and all real work happens */
+/* in the main loop. The flag and length are volatile because they are */
+/* written in the callback and read in the polling loop.               */
 /* ------------------------------------------------------------------ */
 
 static volatile int      rx_ready = 0;
@@ -118,11 +166,11 @@ static void udp_rx_cb(uint32_t src_ip, uint16_t src_port, uint16_t dst_port,
 /*
  * Poll until a well-formed frame of the expected type arrives, or until
  * the iteration budget is exhausted. Returns the payload length on
- * success, or -1 on timeout / malformed frame / wrong type.
+ * success, or -1 on timeout / malformed frame / oversized payload.
  *
  * The budget is an iteration count rather than a wall-clock timeout
  * because the SoC runs at 1 MHz under simulation and has no calibrated
- * timer in this build; it only needs to be large enough that a reply from
+ * timer in this build. It needs only to be large enough that a reply from
  * the host cannot be missed, and finite so a lost datagram cannot hang
  * the device forever.
  */
@@ -137,9 +185,8 @@ static int wait_for_frame(uint8_t expect_type, uint8_t *payload,
 
         uint8_t  type;
         uint16_t len;
-        int      rc = msg_get_hdr(rx_buf, rx_len, &type, &len);
 
-        if (rc != 0) {
+        if (msg_get_hdr(rx_buf, rx_len, &type, &len) != 0) {
             printf("  rx: malformed frame (%u bytes), dropped\n",
                    (unsigned)rx_len);
             rx_ready = 0;
@@ -167,6 +214,138 @@ static int wait_for_frame(uint8_t expect_type, uint8_t *payload,
 }
 
 /* ------------------------------------------------------------------ */
+/* Server authentication: ML-DSA-65 signature over the ML-KEM key       */
+/*                                                                     */
+/* The signature is 3309 bytes and does not fit one datagram, so it is  */
+/* reassembled from MSG_SIG fragments before verification.             */
+/* ------------------------------------------------------------------ */
+
+static uint8_t  sig_buf[MLDSA_SIG_LEN];
+static int      sig_have[SIG_FRAG_COUNT];
+static uint16_t sig_total = 0;
+
+/* Large enough that it belongs in .bss rather than on the stack. */
+static MlDsaKey verify_key;
+
+/*
+ * Accept one MSG_SIG fragment.
+ *   1  = every fragment now present
+ *   0  = accepted, still waiting
+ *  -1  = malformed, ignored
+ */
+static int collect_sig_fragment(const uint8_t *payload, uint16_t payload_len)
+{
+    uint8_t  idx, count;
+    uint16_t total, flen;
+
+    if (sig_get_frag_hdr(payload, payload_len,
+                         &idx, &count, &total, &flen) != 0)
+        return -1;
+
+    if (count != SIG_FRAG_COUNT)
+        return -1;                   /* not the fragmentation we expect */
+
+    uint32_t off = (uint32_t)idx * SIG_FRAG_DATA;
+    if (off + flen > MLDSA_SIG_LEN)
+        return -1;                   /* would overflow the buffer */
+
+    memcpy(sig_buf + off, payload + SIG_FRAG_HDR, flen);
+    sig_have[idx] = 1;
+    sig_total     = total;
+
+    for (int i = 0; i < SIG_FRAG_COUNT; i++)
+        if (!sig_have[i])
+            return 0;
+
+    return 1;
+}
+
+/*
+ * Receive the signature fragments and verify the result against the
+ * server public key pinned into this firmware at build time.
+ *
+ * The pinned key is the root of trust. It reached the device through the
+ * firmware image rather than the network, so an attacker on the path
+ * cannot substitute it. Without that, a signature would prove nothing: a
+ * man-in-the-middle would simply supply its own key and its own signature.
+ *
+ * Returns 0 only if the signature is valid.
+ */
+static int recv_and_verify_signature(const uint8_t *pk)
+{
+    memset(sig_have, 0, sizeof(sig_have));
+    sig_total = 0;
+
+    int complete = 0;
+    for (uint32_t i = 0; i < 4000000 && !complete; i++) {
+        udp_service();
+        if (!rx_ready)
+            continue;
+
+        uint8_t  type;
+        uint16_t len;
+
+        if (msg_get_hdr(rx_buf, rx_len, &type, &len) != 0 ||
+            type != MSG_SIG) {
+            rx_ready = 0;
+            continue;
+        }
+
+        int rc = collect_sig_fragment(rx_buf + MSG_HDR_LEN, len);
+        rx_ready = 0;
+
+        if (rc < 0)
+            printf("  sig: bad fragment, ignored\n");
+        else if (rc == 1)
+            complete = 1;
+    }
+
+    if (!complete) {
+        printf("  sig: timed out waiting for fragments\n");
+        return -1;
+    }
+    if (sig_total != MLDSA_SIG_LEN) {
+        printf("  sig: unexpected total length %u\n", sig_total);
+        return -1;
+    }
+
+    if (wc_MlDsaKey_Init(&verify_key, NULL, INVALID_DEVID) != 0) {
+        printf("  MlDsaKey_Init failed\n");
+        return -1;
+    }
+    if (wc_MlDsaKey_SetParams(&verify_key, WC_ML_DSA_65) != 0) {
+        printf("  MlDsaKey_SetParams failed\n");
+        wc_MlDsaKey_Free(&verify_key);
+        return -1;
+    }
+    if (wc_MlDsaKey_ImportPubRaw(&verify_key,
+                                 SERVER_ID_PUB, SERVER_ID_PUB_LEN) != 0) {
+        printf("  ImportPubRaw failed\n");
+        wc_MlDsaKey_Free(&verify_key);
+        return -1;
+    }
+
+    int verify_res = 0;              /* wolfSSL sets this to 1 when valid */
+    int ret = wc_MlDsaKey_Verify(&verify_key, sig_buf, sig_total,
+                                pk, KEM_PK_LEN, &verify_res);
+    wc_MlDsaKey_Free(&verify_key);
+
+    if (ret != 0) {
+        printf("  Verify call failed: %d\n", ret);
+        return -1;
+    }
+    if (verify_res != 1) {
+        /* The key was not signed by the pinned identity. This is exactly
+         * the man-in-the-middle case the signature exists to catch, so the
+         * session is abandoned before any key material is derived. */
+        printf("  SIGNATURE INVALID - possible MITM, aborting session\n");
+        return -1;
+    }
+
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 
 static void hexdump(const char *label, const uint8_t *p, unsigned n)
 {
@@ -188,7 +367,7 @@ int main(void)
 #endif
     uart_init();
 
-    printf("\n=== PQC IoT client (ML-KEM-768 / AES-256-GCM) ===\n");
+    printf("\n=== PQC IoT client (ML-KEM-768 / ML-DSA-65 / AES-256-GCM) ===\n");
 
     int ret;
 
@@ -232,6 +411,16 @@ int main(void)
     printf("[2] public key received (%d bytes)\n", n);
     hexdump("    pk[0..15] ", pk, 16);
 
+    /* ---------------- step 2b: authenticate the server ---------------- */
+
+    /* Nothing is derived from this key until it is known to come from the
+     * server whose identity is pinned in this firmware. */
+    if (recv_and_verify_signature(pk) != 0) {
+        printf("FATAL: server authentication failed, session abandoned\n");
+        return 1;
+    }
+    printf("[2b] ML-DSA-65 signature verified against pinned server key\n");
+
     /* ---------------- step 3: encapsulate ---------------- */
 
     MlKemKey *kem = wc_MlKemKey_New(WC_ML_KEM_768, NULL, INVALID_DEVID);
@@ -243,6 +432,17 @@ int main(void)
     ret = wc_MlKemKey_DecodePublicKey(kem, pk, KEM_PK_LEN);
     if (ret != 0) {
         printf("FATAL: DecodePublicKey failed: %d\n", ret);
+        wc_MlKemKey_Free(kem);
+        return 1;
+    }
+
+    /* Bind the device RNG to this session's public key, then re-init the
+     * RNG so encapsulation draws from a DRBG seeded with build_seed + pk.
+     * This is what makes the encapsulation randomness fresh per session. */
+    g_session_pk = pk;
+    wc_FreeRng(&global_rng);
+    if (wc_InitRng(&global_rng) != 0) {
+        printf("FATAL: RNG re-init failed\n");
         wc_MlKemKey_Free(kem);
         return 1;
     }
@@ -275,13 +475,13 @@ int main(void)
     /* ---------------- step 5: derive the AEAD key ---------------- */
 
     /*
-     * The raw KEM output is never used as a key directly. HKDF-Expand with
-     * a protocol-specific info string binds the derived key to this
-     * protocol and version, so the same shared secret used under a
-     * different protocol cannot produce the same key.
+     * The raw KEM output is never used as a key directly. HKDF with a
+     * protocol-specific info string binds the derived key to this protocol
+     * and version, and the transcript hash as salt binds it to the exact
+     * handshake messages exchanged: tampering with pk or ct makes the two
+     * sides derive different keys, so the first AEAD tag check fails.
      */
     uint8_t key[AEAD_KEY_LEN];
-
     uint8_t transcript[WC_SHA256_DIGEST_SIZE];
     wc_Sha256 sha;
 
@@ -290,6 +490,7 @@ int main(void)
         wc_Sha256Update(&sha, ct, KEM_CT_LEN) != 0 ||
         wc_Sha256Final(&sha, transcript)      != 0) {
         printf("FATAL: transcript hash failed\n");
+        wc_Sha256Free(&sha);
         return 1;
     }
     wc_Sha256Free(&sha);
@@ -299,6 +500,7 @@ int main(void)
                   transcript, sizeof(transcript),
                   (const byte *)HKDF_INFO, HKDF_INFO_LEN,
                   key, AEAD_KEY_LEN);
+
     /* The shared secret has served its purpose; do not leave it in RAM. */
     memset(ss, 0, sizeof(ss));
 
@@ -313,13 +515,14 @@ int main(void)
 
     /*
      * MSG_DATA payload layout:
-     *   0   8   message counter, big-endian
-     *   8   n   ciphertext
-     *   8+n 16  GCM authentication tag
+     *   0    8   message counter, big-endian
+     *   8    n   ciphertext
+     *   8+n  16  GCM authentication tag
      *
-     * The counter travels with the message so the receiver can rebuild the
-     * nonce; it is authenticated implicitly because any change to it makes
-     * the tag check fail.
+     * The counter travels in the clear so the receiver can rebuild the
+     * nonce. It needs no separate protection: the nonce is an input to
+     * GCM, so altering the counter changes the nonce and the tag check
+     * fails.
      */
     const char *plaintext = "sensor: temp=23.4C humidity=41%";
     const uint16_t pt_len = (uint16_t)strlen(plaintext);
@@ -343,7 +546,6 @@ int main(void)
     tx = udp_get_tx_buffer();
     uint8_t *payload = tx + MSG_HDR_LEN;
 
-    /* counter, big-endian */
     for (int i = 0; i < 8; i++)
         payload[i] = (uint8_t)(c2s_counter >> (56 - 8 * i));
 
@@ -359,8 +561,6 @@ int main(void)
         printf("FATAL: AES-GCM encrypt failed: %d\n", ret);
         return 1;
     }
-    /* TAMPER TEST - flips one ciphertext bit to demonstrate that the GCM
-     * tag check catches modification in flight. REMOVE after capturing. */
 
     uint16_t data_len = (uint16_t)(8 + pt_len + AEAD_TAG_LEN);
     msg_put_hdr(tx, MSG_DATA, data_len);
@@ -370,7 +570,7 @@ int main(void)
         return 1;
     }
 
-    c2s_counter++;   /* never reused under this key */
+    c2s_counter++;   /* strictly increasing: never reused under this key */
 
     printf("[6] encrypted message sent (%u plaintext bytes)\n", pt_len);
     printf("    plaintext was: %s\n", plaintext);
@@ -380,7 +580,7 @@ int main(void)
 
     printf("=== session complete ===\n");
 
-    /* Keep servicing the stack so ARP/ICMP stay answerable. */
+    /* Keep servicing the stack so ARP and ICMP stay answerable. */
     for (;;)
         udp_service();
 

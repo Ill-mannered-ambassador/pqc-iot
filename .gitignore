@@ -5,3 +5,7 @@ client/client
 *.pcapng
 CLAUDE.md
 .claude/
+firmware/seed.h
+firmware/seed.h
+server/server_identity.key
+firmware/server_id.h

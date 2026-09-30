@@ -28,6 +28,8 @@
 #include <wolfssl/wolfcrypt/aes.h>
 #include <wolfssl/wolfcrypt/sha256.h>
 #include "proto.h"
+#include <wolfssl/wolfcrypt/dilithium.h>
+#include <wolfssl/wolfcrypt/wc_mldsa.h>
 
 /* If wolfSSL's sizes disagree with proto.h, fail the build rather than
  * silently truncating a key at runtime. */
@@ -35,7 +37,10 @@ _Static_assert(WC_ML_KEM_768_PUBLIC_KEY_SIZE  == KEM_PK_LEN,
                "KEM_PK_LEN does not match wolfSSL");
 _Static_assert(WC_ML_KEM_768_CIPHER_TEXT_SIZE == KEM_CT_LEN,
                "KEM_CT_LEN does not match wolfSSL");
+static MlDsaKey g_id_key;
+static int      g_id_ready = 0;
 
+#define IDENTITY_PATH "server/server_identity.key"
 /* MSG_DATA payload: 8-byte counter || ciphertext || 16-byte tag */
 #define DATA_OVERHEAD   (8 + AEAD_TAG_LEN)
 
@@ -73,6 +78,104 @@ static void session_reset(struct session *s)
 }
 
 /* ------------------------------------------------------------------ */
+static int load_identity(void)
+{
+    FILE *fp = fopen(IDENTITY_PATH, "rb");
+    if (!fp) { perror(IDENTITY_PATH); return -1; }
+ 
+    /* The raw private key is 4032 bytes; read whatever the file holds. */
+    static uint8_t priv[8192];
+    size_t n = fread(priv, 1, sizeof(priv), fp);
+    fclose(fp);
+    if (n == 0 || n == sizeof(priv)) {
+        fprintf(stderr, "identity key: bad size %zu\n", n);
+        return -1;
+    }
+ 
+    if (wc_MlDsaKey_Init(&g_id_key, NULL, INVALID_DEVID) != 0) {
+        fprintf(stderr, "MlDsaKey_Init failed\n");
+        return -1;
+    }
+    if (wc_MlDsaKey_SetParams(&g_id_key, WC_ML_DSA_65) != 0) {
+        fprintf(stderr, "MlDsaKey_SetParams failed\n");
+        wc_MlDsaKey_Free(&g_id_key);
+        return -1;
+    }
+    if (wc_MlDsaKey_ImportPrivRaw(&g_id_key, priv, (word32)n) != 0) {
+        fprintf(stderr, "ImportPrivRaw failed\n");
+        wc_MlDsaKey_Free(&g_id_key);
+        return -1;
+    }
+ 
+    /* Wipe the local copy; the key now lives inside g_id_key. */
+    memset(priv, 0, sizeof(priv));
+    g_id_ready = 1;
+    printf("server identity loaded (ML-DSA-65)\n");
+    return 0;
+}
+static int send_signature(int sock, const uint8_t *pk,
+                          const struct sockaddr_in *peer, socklen_t peer_len)
+{
+    if (!g_id_ready) {
+        fprintf(stderr, "  no identity key loaded\n");
+        return -1;
+    }
+
+    /* Sign the raw ML-KEM public key. Because that key is ephemeral, the
+     * signature is effectively bound to this session: a replayed old
+     * signature carries an old pk the server no longer has the private
+     * half of, so the client's later encapsulation would target a key
+     * nobody can decapsulate. */
+    static uint8_t sig[MLDSA_SIG_LEN];
+    word32 sig_len = sizeof(sig);
+
+    /* Sign needs an RNG (ML-DSA signing is randomized). Reuse a local one. */
+    WC_RNG srng;
+    if (wc_InitRng(&srng) != 0) {
+        fprintf(stderr, "  sign RNG init failed\n");
+        return -1;
+    }
+
+    int ret = wc_MlDsaKey_Sign(&g_id_key,sig, &sig_len,
+                               pk, KEM_PK_LEN, &srng);
+    wc_FreeRng(&srng);
+
+    if (ret != 0) {
+        fprintf(stderr, "  ML-DSA sign failed: %d\n", ret);
+        return -1;
+    }
+    if (sig_len != MLDSA_SIG_LEN) {
+        fprintf(stderr, "  unexpected signature length %u\n", sig_len);
+        return -1;
+    }
+
+    /* Fragment the signature across SIG_FRAG_COUNT datagrams. */
+    uint8_t count = (uint8_t)SIG_FRAG_COUNT;
+    for (uint8_t idx = 0; idx < count; idx++) {
+        uint32_t off  = (uint32_t)idx * SIG_FRAG_DATA;
+        uint16_t flen = (uint16_t)((sig_len - off < SIG_FRAG_DATA)
+                                 ? (sig_len - off) : SIG_FRAG_DATA);
+
+        uint8_t dgram[MSG_HDR_LEN + SIG_FRAG_HDR + SIG_FRAG_DATA];
+        uint8_t *body = dgram + MSG_HDR_LEN;
+
+        sig_put_frag_hdr(body, idx, count, (uint16_t)sig_len);
+        memcpy(body + SIG_FRAG_HDR, sig + off, flen);
+
+        uint16_t payload = (uint16_t)(SIG_FRAG_HDR + flen);
+        msg_put_hdr(dgram, MSG_SIG, payload);
+
+        if (sendto(sock, dgram, MSG_HDR_LEN + payload, 0,
+                   (const struct sockaddr *)peer, peer_len) < 0) {
+            perror("  sendto sig fragment");
+            return -1;
+        }
+    }
+
+    printf("  signed ML-KEM public key, sent %u signature fragments (%u bytes)\n",
+           count, sig_len);
+    return 0;
+}
 
 static int handle_hello(int sock, struct session *s, WC_RNG *rng,
                         const struct sockaddr_in *peer, socklen_t peer_len)
@@ -120,6 +223,11 @@ static int handle_hello(int sock, struct session *s, WC_RNG *rng,
     printf("  fresh ephemeral keypair generated, public key sent (%d bytes)\n",
            KEM_PK_LEN);
     hexdump("    pk[0..15] ", out + MSG_HDR_LEN, 16);
+    if (send_signature(sock, out + MSG_HDR_LEN, peer, peer_len) != 0) {
+        session_reset(s);
+        return -1;
+    }
+    
     return 0;
 }
 
@@ -307,6 +415,10 @@ int main(void)
         goto out;
     }
     rng_ready = 1;
+    if (load_identity() != 0) {
+        fprintf(stderr, "FATAL: cannot load server identity\n");
+        goto out;
+    }
 
     printf("=== PQC IoT server (ML-KEM-768 / AES-256-GCM) ===\n");
     printf("listening on 0.0.0.0:%d\n\n", SERVER_PORT);
@@ -365,6 +477,7 @@ int main(void)
 
 out:
     session_reset(&sess);
+    if (g_id_ready) wc_MlDsaKey_Free(&g_id_key);
     if (rng_ready)
         wc_FreeRng(&rng);
     close(sock);

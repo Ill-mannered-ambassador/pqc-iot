@@ -120,5 +120,69 @@ static inline void aead_make_iv(uint8_t iv[AEAD_IV_LEN],
     iv[10] = (uint8_t)(counter >>  8);
     iv[11] = (uint8_t)(counter);
 }
+/* =================================================================== */
+/* APPEND THESE TO common/proto.h, just before the final #endif        */
+/* =================================================================== */
 
+/* ------------------------------------------------------------------ */
+/* ML-DSA-65 server authentication (Dilithium level 3)                 */
+/*                                                                     */
+/* The server holds a long-term ML-DSA keypair. Its public key is      */
+/* pinned into the device firmware (server_id.h). Each session the     */
+/* server signs its ephemeral ML-KEM public key; the device verifies   */
+/* that signature against the pinned key before encapsulating, so a    */
+/* man-in-the-middle cannot substitute its own ML-KEM key.             */
+/* ------------------------------------------------------------------ */
+
+#define MLDSA_PUB_LEN   1952
+#define MLDSA_SIG_LEN   3309
+
+/*
+ * The 3309-byte signature does not fit one datagram, so it is sent as
+ * MSG_SIG fragments and reassembled by the device.
+ *
+ * MSG_SIG payload layout:
+ *   offset 0   1   fragment index   (0-based)
+ *   offset 1   1   fragment count   (total number of fragments)
+ *   offset 2   2   total signature length, big-endian
+ *   offset 4   n   this fragment's bytes
+ *
+ * SIG_FRAG_DATA is the max signature bytes per fragment. 1024 keeps each
+ * datagram well under the MTU (1024 + 4 header + 3 msg header = 1031),
+ * giving ceil(3309/1024) = 4 fragments with comfortable margin.
+ */
+#define MSG_SIG          0x04
+
+#define SIG_FRAG_HDR     4                       /* index+count+len16 */
+#define SIG_FRAG_DATA    1024
+#define SIG_FRAG_COUNT   ((MLDSA_SIG_LEN + SIG_FRAG_DATA - 1) / SIG_FRAG_DATA)
+
+/* Write a MSG_SIG fragment's inner header (after the 3-byte MSG_HDR). */
+static inline void sig_put_frag_hdr(uint8_t *p, uint8_t idx, uint8_t count,
+                                    uint16_t total_len)
+{
+    p[0] = idx;
+    p[1] = count;
+    p[2] = (uint8_t)(total_len >> 8);
+    p[3] = (uint8_t)(total_len & 0xff);
+}
+
+/* Parse a MSG_SIG fragment header. Returns 0 on success. frag_len is the
+ * number of signature bytes in this fragment (payload_len - SIG_FRAG_HDR). */
+static inline int sig_get_frag_hdr(const uint8_t *p, uint16_t payload_len,
+                                   uint8_t *idx, uint8_t *count,
+                                   uint16_t *total_len, uint16_t *frag_len)
+{
+    if (payload_len < SIG_FRAG_HDR)
+        return -1;
+    *idx       = p[0];
+    *count     = p[1];
+    *total_len = (uint16_t)((p[2] << 8) | p[3]);
+    *frag_len  = (uint16_t)(payload_len - SIG_FRAG_HDR);
+    if (*idx >= *count)
+        return -1;
+    if (*total_len > MLDSA_SIG_LEN)
+        return -1;
+    return 0;
+}
 #endif /* PROTO_H */
