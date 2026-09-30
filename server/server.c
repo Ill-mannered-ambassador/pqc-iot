@@ -21,13 +21,12 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
-
 #include <wolfssl/options.h>
 #include <wolfssl/wolfcrypt/wc_mlkem.h>
 #include <wolfssl/wolfcrypt/random.h>
 #include <wolfssl/wolfcrypt/hmac.h>
 #include <wolfssl/wolfcrypt/aes.h>
-
+#include <wolfssl/wolfcrypt/sha256.h>
 #include "proto.h"
 
 /* If wolfSSL's sizes disagree with proto.h, fail the build rather than
@@ -42,6 +41,7 @@ _Static_assert(WC_ML_KEM_768_CIPHER_TEXT_SIZE == KEM_CT_LEN,
 
 struct session {
     MlKemKey          *kem;          /* ephemeral keypair, NULL when idle  */
+    uint8_t            pk[KEM_PK_LEN];   /* kept for transcript binding */
     uint8_t            key[AEAD_KEY_LEN];
     int                have_key;
     uint64_t           last_c2s;     /* highest counter accepted so far    */
@@ -104,7 +104,7 @@ static int handle_hello(int sock, struct session *s, WC_RNG *rng,
         session_reset(s);
         return -1;
     }
-
+    memcpy(s->pk, out + MSG_HDR_LEN, KEM_PK_LEN);
     msg_put_hdr(out, MSG_KEM_PK, KEM_PK_LEN);
 
     if (sendto(sock, out, sizeof(out), 0,
@@ -158,9 +158,27 @@ static int handle_kem_ct(struct session *s,
      * derived different keys.
      */
 
+    /* Transcript binding: the session key commits to the exact handshake
+     * messages seen. Any tampering with pk or ct in flight makes the two
+     * sides derive different keys, so the first AEAD tag check fails.
+     * Neither side transmits anything extra: both already hold pk and ct. */
+    uint8_t transcript[WC_SHA256_DIGEST_SIZE];
+    wc_Sha256 sha;
+
+    if (wc_InitSha256(&sha) != 0 ||
+        wc_Sha256Update(&sha, s->pk, KEM_PK_LEN) != 0 ||
+        wc_Sha256Update(&sha, ct, ct_len)        != 0 ||
+        wc_Sha256Final(&sha, transcript)         != 0) {
+        fprintf(stderr, "  transcript hash failed\n");
+        wc_Sha256Free(&sha);
+        memset(ss, 0, sizeof(ss));
+        return -1;
+    }
+    wc_Sha256Free(&sha);
+
     ret = wc_HKDF(WC_SHA256,
                   ss, KEM_SS_LEN,
-                  NULL, 0,
+                  transcript, sizeof(transcript),        /* salt */
                   (const byte *)HKDF_INFO, HKDF_INFO_LEN,
                   s->key, AEAD_KEY_LEN);
 

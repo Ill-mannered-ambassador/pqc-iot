@@ -32,7 +32,7 @@
 #include <wolfssl/wolfcrypt/random.h>
 #include <wolfssl/wolfcrypt/hmac.h>
 #include <wolfssl/wolfcrypt/aes.h>
-
+#include <wolfssl/wolfcrypt/sha256.h>
 #include "proto.h"
 
 #ifdef min
@@ -282,12 +282,23 @@ int main(void)
      */
     uint8_t key[AEAD_KEY_LEN];
 
+    uint8_t transcript[WC_SHA256_DIGEST_SIZE];
+    wc_Sha256 sha;
+
+    if (wc_InitSha256(&sha) != 0 ||
+        wc_Sha256Update(&sha, pk, KEM_PK_LEN) != 0 ||
+        wc_Sha256Update(&sha, ct, KEM_CT_LEN) != 0 ||
+        wc_Sha256Final(&sha, transcript)      != 0) {
+        printf("FATAL: transcript hash failed\n");
+        return 1;
+    }
+    wc_Sha256Free(&sha);
+
     ret = wc_HKDF(WC_SHA256,
                   ss, KEM_SS_LEN,
-                  NULL, 0,                                  /* no salt */
+                  transcript, sizeof(transcript),
                   (const byte *)HKDF_INFO, HKDF_INFO_LEN,
                   key, AEAD_KEY_LEN);
-
     /* The shared secret has served its purpose; do not leave it in RAM. */
     memset(ss, 0, sizeof(ss));
 
