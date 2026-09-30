@@ -1,12 +1,17 @@
 /*
  * PQC IoT demo - server (host side).
  *
- * Stage 1: on HELLO, generate a fresh ephemeral ML-KEM-768 keypair and
- * return the encoded public key. Decapsulation and AEAD follow in stage 2.
+ * Session flow:
  *
- * The keypair is ephemeral by design: it is generated per session, used
- * once, and freed. A compromise of the server's long-term state therefore
- * cannot decrypt previously recorded sessions.
+ *   1.  <- HELLO            from the device
+ *   2.  -> ML-KEM-768 public key (fresh ephemeral keypair, 1184 B)
+ *   3.  <- ciphertext       (1088 B)
+ *   4.  decapsulate -> shared secret; HKDF -> AES-256 key
+ *   5.  <- AES-256-GCM protected message, decrypted and authenticated
+ *
+ * The keypair is ephemeral: generated per session, used once, freed. A
+ * later compromise of the server therefore cannot decrypt recorded
+ * sessions, since the private key no longer exists anywhere.
  */
 
 #include <stdio.h>
@@ -20,30 +25,36 @@
 #include <wolfssl/options.h>
 #include <wolfssl/wolfcrypt/wc_mlkem.h>
 #include <wolfssl/wolfcrypt/random.h>
+#include <wolfssl/wolfcrypt/hmac.h>
+#include <wolfssl/wolfcrypt/aes.h>
 
 #include "proto.h"
 
-/* If wolfSSL's own sizes disagree with proto.h, fail the build rather than
+/* If wolfSSL's sizes disagree with proto.h, fail the build rather than
  * silently truncating a key at runtime. */
 _Static_assert(WC_ML_KEM_768_PUBLIC_KEY_SIZE  == KEM_PK_LEN,
                "KEM_PK_LEN does not match wolfSSL");
 _Static_assert(WC_ML_KEM_768_CIPHER_TEXT_SIZE == KEM_CT_LEN,
                "KEM_CT_LEN does not match wolfSSL");
 
-/* Per-session state. One session at a time is enough for this demo. */
+/* MSG_DATA payload: 8-byte counter || ciphertext || 16-byte tag */
+#define DATA_OVERHEAD   (8 + AEAD_TAG_LEN)
+
 struct session {
-    MlKemKey *kem;                  /* ephemeral keypair, NULL when idle */
+    MlKemKey          *kem;          /* ephemeral keypair, NULL when idle  */
+    uint8_t            key[AEAD_KEY_LEN];
+    int                have_key;
+    uint64_t           last_c2s;     /* highest counter accepted so far    */
+    int                seen_data;
     struct sockaddr_in peer;
-    socklen_t peer_len;
+    socklen_t          peer_len;
 };
 
 static void hexdump(const char *label, const uint8_t *p, size_t n)
 {
-    printf("%s (%zu bytes): ", label, n);
-    for (size_t i = 0; i < n && i < 16; i++)
+    printf("%s", label);
+    for (size_t i = 0; i < n; i++)
         printf("%02x", p[i]);
-    if (n > 16)
-        printf("...");
     printf("\n");
 }
 
@@ -53,42 +64,43 @@ static void session_reset(struct session *s)
         wc_MlKemKey_Free(s->kem);
         s->kem = NULL;
     }
+    memset(s->key, 0, sizeof(s->key));
+    s->have_key  = 0;
+    s->last_c2s  = 0;
+    s->seen_data = 0;
     memset(&s->peer, 0, sizeof(s->peer));
-    s->peer_len = 0;
+    s->peer_len  = 0;
 }
 
-/*
- * Generate a fresh keypair and send its public key to the peer.
- * Returns 0 on success, -1 on failure (session left reset).
- */
+/* ------------------------------------------------------------------ */
+
 static int handle_hello(int sock, struct session *s, WC_RNG *rng,
                         const struct sockaddr_in *peer, socklen_t peer_len)
 {
     int ret;
 
-    /* Any previous session is abandoned: its private key is freed here and
-     * never reused, so a new HELLO cannot resume an old session's keys. */
+    /* Abandon any previous session: its private key is freed here and is
+     * never reused, so a new HELLO cannot resume old key material. */
     session_reset(s);
 
     s->kem = wc_MlKemKey_New(WC_ML_KEM_768, NULL, INVALID_DEVID);
     if (s->kem == NULL) {
-        fprintf(stderr, "wc_MlKemKey_New failed\n");
+        fprintf(stderr, "  wc_MlKemKey_New failed\n");
         return -1;
     }
 
     ret = wc_MlKemKey_MakeKey(s->kem, rng);
     if (ret != 0) {
-        fprintf(stderr, "wc_MlKemKey_MakeKey failed: %d\n", ret);
+        fprintf(stderr, "  wc_MlKemKey_MakeKey failed: %d\n", ret);
         session_reset(s);
         return -1;
     }
 
-    /* Header + public key must fit one datagram: 3 + 1184 = 1187 bytes. */
     uint8_t out[MSG_HDR_LEN + KEM_PK_LEN];
 
     ret = wc_MlKemKey_EncodePublicKey(s->kem, out + MSG_HDR_LEN, KEM_PK_LEN);
     if (ret != 0) {
-        fprintf(stderr, "wc_MlKemKey_EncodePublicKey failed: %d\n", ret);
+        fprintf(stderr, "  EncodePublicKey failed: %d\n", ret);
         session_reset(s);
         return -1;
     }
@@ -97,7 +109,7 @@ static int handle_hello(int sock, struct session *s, WC_RNG *rng,
 
     if (sendto(sock, out, sizeof(out), 0,
                (const struct sockaddr *)peer, peer_len) < 0) {
-        perror("sendto");
+        perror("  sendto");
         session_reset(s);
         return -1;
     }
@@ -105,17 +117,158 @@ static int handle_hello(int sock, struct session *s, WC_RNG *rng,
     s->peer     = *peer;
     s->peer_len = peer_len;
 
-    hexdump("  sent public key", out + MSG_HDR_LEN, KEM_PK_LEN);
-    printf("  session open, awaiting ciphertext\n");
+    printf("  fresh ephemeral keypair generated, public key sent (%d bytes)\n",
+           KEM_PK_LEN);
+    hexdump("    pk[0..15] ", out + MSG_HDR_LEN, 16);
     return 0;
 }
+
+/* Decapsulate the client's ciphertext and derive the session key. */
+static int handle_kem_ct(struct session *s,
+                         const uint8_t *ct, uint16_t ct_len)
+{
+    int ret;
+
+    if (s->kem == NULL) {
+        fprintf(stderr, "  ciphertext with no session in progress\n");
+        return -1;
+    }
+    if (ct_len != KEM_CT_LEN) {
+        fprintf(stderr, "  ciphertext length %u, expected %d\n",
+                ct_len, KEM_CT_LEN);
+        return -1;
+    }
+
+    uint8_t ss[KEM_SS_LEN];
+
+    ret = wc_MlKemKey_Decapsulate(s->kem, ss, ct, ct_len);
+    if (ret != 0) {
+        fprintf(stderr, "  Decapsulate failed: %d\n", ret);
+        memset(ss, 0, sizeof(ss));
+        return -1;
+    }
+
+    hexdump("    shared secret ", ss, KEM_SS_LEN);
+
+    /*
+     * Note on ML-KEM decapsulation: it does not report "wrong ciphertext".
+     * A tampered ciphertext yields a different but well-formed secret
+     * (implicit rejection, FIPS 203). Detection therefore happens at the
+     * AEAD layer, where the GCM tag check fails because the two sides
+     * derived different keys.
+     */
+
+    ret = wc_HKDF(WC_SHA256,
+                  ss, KEM_SS_LEN,
+                  NULL, 0,
+                  (const byte *)HKDF_INFO, HKDF_INFO_LEN,
+                  s->key, AEAD_KEY_LEN);
+
+    memset(ss, 0, sizeof(ss));
+
+    if (ret != 0) {
+        fprintf(stderr, "  HKDF failed: %d\n", ret);
+        return -1;
+    }
+
+    /* The private key has done its one job. Drop it now: holding it any
+     * longer only widens the window in which it could be compromised. */
+    wc_MlKemKey_Free(s->kem);
+    s->kem = NULL;
+
+    s->have_key = 1;
+    hexdump("    session key   ", s->key, AEAD_KEY_LEN);
+    printf("  key agreement complete\n");
+    return 0;
+}
+
+/* Decrypt and authenticate an application message. */
+static int handle_data(struct session *s, const uint8_t *p, uint16_t len)
+{
+    if (!s->have_key) {
+        fprintf(stderr, "  data before key agreement, dropped\n");
+        return -1;
+    }
+    if (len <= DATA_OVERHEAD) {
+        fprintf(stderr, "  data frame too short (%u bytes)\n", len);
+        return -1;
+    }
+
+    uint64_t counter = 0;
+    for (int i = 0; i < 8; i++)
+        counter = (counter << 8) | p[i];
+
+    /*
+     * Replay / reorder check. The counter is strictly increasing at the
+     * sender, so anything not greater than the highest already accepted is
+     * either a replay or a duplicate delivered by the network, and is
+     * discarded before any cryptographic work is done.
+     */
+    if (s->seen_data && counter <= s->last_c2s) {
+        fprintf(stderr, "  counter %llu replays or reorders %llu, dropped\n",
+                (unsigned long long)counter,
+                (unsigned long long)s->last_c2s);
+        return -1;
+    }
+
+    uint16_t ct_len = (uint16_t)(len - DATA_OVERHEAD);
+    const uint8_t *ct  = p + 8;
+    const uint8_t *tag = p + 8 + ct_len;
+
+    uint8_t iv[AEAD_IV_LEN];
+    aead_make_iv(iv, DIR_C2S, counter);
+
+    uint8_t pt[MAX_DGRAM];
+    Aes aes;
+    int ret;
+
+    if (wc_AesInit(&aes, NULL, INVALID_DEVID) != 0) {
+        fprintf(stderr, "  wc_AesInit failed\n");
+        return -1;
+    }
+    if (wc_AesGcmSetKey(&aes, s->key, AEAD_KEY_LEN) != 0) {
+        fprintf(stderr, "  wc_AesGcmSetKey failed\n");
+        wc_AesFree(&aes);
+        return -1;
+    }
+
+    ret = wc_AesGcmDecrypt(&aes, pt, ct, ct_len,
+                           iv, AEAD_IV_LEN,
+                           tag, AEAD_TAG_LEN,
+                           NULL, 0);
+    wc_AesFree(&aes);
+
+    if (ret != 0) {
+        /* Tag check failed: the message was altered in flight, or the two
+         * sides do not in fact share a key. Either way the plaintext in
+         * pt[] is meaningless and must not be used. */
+        fprintf(stderr, "  AUTHENTICATION FAILED (%d) - message rejected\n",
+                ret);
+        memset(pt, 0, sizeof(pt));
+        return -1;
+    }
+
+    s->last_c2s  = counter;
+    s->seen_data = 1;
+
+    printf("  authenticated, counter=%llu, %u bytes\n",
+           (unsigned long long)counter, ct_len);
+    printf("  plaintext: %.*s\n", (int)ct_len, (char *)pt);
+
+    memset(pt, 0, sizeof(pt));
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 
 int main(void)
 {
     int rc = 1;
     WC_RNG rng;
-    struct session sess = { .kem = NULL };
     int rng_ready = 0;
+    struct session sess;
+
+    memset(&sess, 0, sizeof(sess));
 
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) { perror("socket"); return 1; }
@@ -137,7 +290,8 @@ int main(void)
     }
     rng_ready = 1;
 
-    printf("listening on 0.0.0.0:%d\n", SERVER_PORT);
+    printf("=== PQC IoT server (ML-KEM-768 / AES-256-GCM) ===\n");
+    printf("listening on 0.0.0.0:%d\n\n", SERVER_PORT);
 
     for (;;) {
         uint8_t buf[MAX_DGRAM];
@@ -154,9 +308,8 @@ int main(void)
         uint8_t  type;
         uint16_t len;
 
-        /* Reject anything that is not a well-formed frame before looking at
-         * its contents: a short or over-long datagram never reaches the
-         * crypto path. */
+        /* Anything not a well-formed frame is discarded before its
+         * contents are examined at all. */
         if (msg_get_hdr(buf, (uint32_t)n, &type, &len) != 0) {
             printf("malformed frame from %s:%u (%zd bytes), dropped\n",
                    ip, ntohs(peer.sin_port), n);
@@ -169,17 +322,25 @@ int main(void)
         switch (type) {
         case MSG_HELLO:
             if (handle_hello(sock, &sess, &rng, &peer, peer_len) != 0)
-                printf("  hello handling failed\n");
+                printf("  hello failed\n");
             break;
 
         case MSG_KEM_CT:
-            printf("  ciphertext received (stage 2 not implemented yet)\n");
+            if (handle_kem_ct(&sess, buf + MSG_HDR_LEN, len) != 0)
+                printf("  key agreement failed\n");
+            break;
+
+        case MSG_DATA:
+            if (handle_data(&sess, buf + MSG_HDR_LEN, len) != 0)
+                printf("  message rejected\n");
             break;
 
         default:
             printf("  unexpected message type, dropped\n");
             break;
         }
+
+        printf("\n");
     }
 
     rc = 0;
