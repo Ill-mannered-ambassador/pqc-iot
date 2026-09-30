@@ -100,7 +100,7 @@ export SIM=~/Constraint_Env_Sim      # the LiteX simulation environment
 ```bash
 # Arch
 sudo pacman -S --needed base-devel git python cmake autoconf automake libtool \
-    verilator libevent json-c tcpdump wireshark-cli
+    verilator libevent json-c tcpdump wireshark-cli riscv64-elf-gcc
 
 # Ubuntu
 sudo apt install build-essential git python3-venv cmake autoconf automake libtool \
@@ -120,8 +120,12 @@ source litex-env/bin/activate
 chmod +x litex_setup.py
 ./litex_setup.py --init --install
 pip3 install meson ninja
-sudo ./litex_setup.py --gcc=riscv          # RISC-V GCC toolchain
+sudo ./litex_setup.py --gcc=riscv          # Ubuntu only: RISC-V GCC toolchain
 ```
+
+On Arch, skip the `--gcc=riscv` line. The `riscv64-elf-gcc` package from
+step 1 is the toolchain, and LiteX finds it automatically. The setup script
+would instead install `riscv64-linux-gnu-gcc`, which is not needed.
 
 Keep `litex-env` activated in every terminal that runs `litex_sim` or
 `litex_bare_metal_demo`.
