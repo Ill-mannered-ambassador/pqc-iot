@@ -5,13 +5,19 @@
  *
  *   1.  <- HELLO            from the device
  *   2.  -> ML-KEM-768 public key (fresh ephemeral keypair, 1184 B)
+ *   2b. -> ML-DSA-65 signature over that public key (3309 B, sent as
+ *          MSG_SIG fragments), made with the server's long-term identity
+ *          key; the device verifies it against its pinned copy of the
+ *          server public key before encapsulating
  *   3.  <- ciphertext       (1088 B)
  *   4.  decapsulate -> shared secret; HKDF -> AES-256 key
  *   5.  <- AES-256-GCM protected message, decrypted and authenticated
  *
- * The keypair is ephemeral: generated per session, used once, freed. A
- * later compromise of the server therefore cannot decrypt recorded
- * sessions, since the private key no longer exists anywhere.
+ * The ML-KEM keypair is ephemeral: generated per session, used once,
+ * freed. A later compromise of the server therefore cannot decrypt
+ * recorded sessions, since the private key no longer exists anywhere.
+ * The ML-DSA identity key is long-term and is loaded from
+ * server/server_identity.key (produced by tools/gen_identity).
  */
 
 #include <stdio.h>
@@ -421,7 +427,7 @@ int main(void)
         goto out;
     }
 
-    printf("=== PQC IoT server (ML-KEM-768 / AES-256-GCM) ===\n");
+    printf("=== PQC IoT server (ML-KEM-768 / ML-DSA-65 / AES-256-GCM) ===\n");
     printf("listening on 0.0.0.0:%d\n\n", SERVER_PORT);
 
     for (;;) {

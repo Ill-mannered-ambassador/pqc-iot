@@ -120,9 +120,6 @@ static inline void aead_make_iv(uint8_t iv[AEAD_IV_LEN],
     iv[10] = (uint8_t)(counter >>  8);
     iv[11] = (uint8_t)(counter);
 }
-/* =================================================================== */
-/* APPEND THESE TO common/proto.h, just before the final #endif        */
-/* =================================================================== */
 
 /* ------------------------------------------------------------------ */
 /* ML-DSA-65 server authentication (Dilithium level 3)                 */
