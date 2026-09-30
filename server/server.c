@@ -170,6 +170,7 @@ static int send_signature(int sock, const uint8_t *pk,
             perror("  sendto sig fragment");
             return -1;
         }
+	usleep(200000);
     }
 
     printf("  signed ML-KEM public key, sent %u signature fragments (%u bytes)\n",
