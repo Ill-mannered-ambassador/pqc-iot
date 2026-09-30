@@ -359,6 +359,8 @@ int main(void)
         printf("FATAL: AES-GCM encrypt failed: %d\n", ret);
         return 1;
     }
+    /* TAMPER TEST - flips one ciphertext bit to demonstrate that the GCM
+     * tag check catches modification in flight. REMOVE after capturing. */
 
     uint16_t data_len = (uint16_t)(8 + pt_len + AEAD_TAG_LEN);
     msg_put_hdr(tx, MSG_DATA, data_len);
